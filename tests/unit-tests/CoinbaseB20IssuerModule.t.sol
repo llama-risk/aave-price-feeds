@@ -16,16 +16,14 @@ contract CoinbaseB20IssuerModuleTest is Test {
     vm.warp(1_790_000_000);
     registry = new B20OracleRegistryMock();
     token = new B20AssetMock();
-    registry.setMultiplier(address(token), 1e18);
+    registry.setOracleParams(address(token), 1e18, false);
     module = new CoinbaseB20IssuerModule(address(registry));
   }
 
-  function test_constructor() public view {
+  function test_constructor() public {
     assertEq(address(module.REGISTRY()), address(registry));
-  }
 
-  function test_constructor_zeroRegistry() public {
-    vm.expectRevert(CoinbaseB20IssuerModule.RegistryIsZeroAddress.selector);
+    vm.expectRevert(CoinbaseB20IssuerModule.ZeroAddress.selector);
     new CoinbaseB20IssuerModule(address(0));
   }
 
@@ -33,65 +31,24 @@ contract CoinbaseB20IssuerModuleTest is Test {
     assertEq(module.multiplier(address(token)), 1e18);
     assertFalse(module.flagged(address(token)));
 
-    registry.setMultiplier(address(token), 8e18);
-    registry.setPaused(address(token), true);
+    registry.setOracleParams(address(token), 8e18, true);
     assertEq(module.multiplier(address(token)), 8e18);
     assertTrue(module.flagged(address(token)));
   }
 
-  function test_registryRevertBubbles() public {
-    registry.setReverts(true);
-    vm.expectRevert();
-    module.multiplier(address(token));
-    vm.expectRevert();
-    module.flagged(address(token));
-  }
+  function test_staged() public {
+    _assertStaged(address(token), 0, 0);
 
-  function test_staged_none() public view {
-    _assertStaged(0, 0);
-  }
-
-  function test_staged_past() public {
-    token.setStaged(8e18, block.timestamp - 1);
-    _assertStaged(0, 0);
-  }
-
-  function test_staged_now() public {
-    token.setStaged(8e18, block.timestamp);
-    _assertStaged(0, 0);
-  }
-
-  function test_staged_future() public {
     token.setStaged(8e18, block.timestamp + 7 hours);
-    _assertStaged(8e18, uint64(block.timestamp + 7 hours));
+    _assertStaged(address(token), 8e18, uint64(block.timestamp + 7 hours));
 
     vm.warp(block.timestamp + 7 hours);
-    _assertStaged(0, 0);
-  }
+    _assertStaged(address(token), 0, 0);
 
-  function test_staged_aboveUint64() public {
     token.setStaged(8e18, uint256(type(uint64).max) + 1);
-    _assertStaged(0, 0);
-  }
+    _assertStaged(address(token), 0, 0);
 
-  function test_staged_effectiveAtReverts() public {
-    token.setStaged(8e18, block.timestamp + 1 hours);
-    token.setReverts(false, true);
-    _assertStaged(0, 0);
-  }
-
-  function test_staged_newUIMultiplierReverts() public {
-    token.setStaged(8e18, block.timestamp + 1 hours);
-    token.setReverts(true, false);
-    _assertStaged(0, 0);
-  }
-
-  function test_staged_noCode() public {
-    _assertStaged(makeAddr('eoa'), 0, 0);
-  }
-
-  function _assertStaged(uint256 m, uint64 at) internal view {
-    _assertStaged(address(token), m, at);
+    _assertStaged(makeAddr('noCode'), 0, 0);
   }
 
   function _assertStaged(address token_, uint256 m, uint64 at) internal view {

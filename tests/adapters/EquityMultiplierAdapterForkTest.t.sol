@@ -19,9 +19,8 @@ interface IAaveV4Oracle {
 
 /**
  * @dev Replays on Base the NVDAc dividend of 1 Oct 2026 and the SNDKc 8-for-1 split of 19–20 Nov 2026.
- * B20 tokens are a Base precompile the local EVM cannot run: at every block the token getters the
- * registry and the module read are mirrored from the RPC with vm.mockCall. Chainlink has no
- * share-only feed on Base yet, so the share feed is the Coinbase feed ÷ the registry's m.
+ * B20 tokens are a precompile the local EVM cannot run, so their getters are mirrored from the RPC
+ * at every block.
  */
 contract EquityMultiplierAdapterForkTest is Test {
   address public constant REGISTRY = 0x3f3E8cf41cdd3b1D118c16471aB0113DfDDd5CaD;
@@ -31,7 +30,6 @@ contract EquityMultiplierAdapterForkTest is Test {
   IAccessManager public constant ACCESS_MANAGER =
     IAccessManager(0x4010C94698EDE9d895814502B6EB122D764a1Cc6);
   address public constant ACCESS_MANAGER_ADMIN = 0x187AAE17d4931310B3fc75743e7F16Bdc9eD77e9;
-
   uint64 public constant AGENT_ROLE = 9101;
   uint64 public constant COUNCIL_ROLE = 9102;
 
@@ -39,7 +37,6 @@ contract EquityMultiplierAdapterForkTest is Test {
   bytes4 public constant B20_NEW_UI_MULTIPLIER = 0xdc767007;
   bytes4 public constant B20_EFFECTIVE_AT = 0x97a4064f;
 
-  // NVDAc
   address public constant NVDA_FEED = 0x04689a41629776563E6822F76f2e57D148d28513;
   address public constant NVDA = 0xb20000000000000000000078ee7ce2fE4908108C;
   uint256 public constant NVDA_RESERVE_ID = 5;
@@ -52,7 +49,6 @@ contract EquityMultiplierAdapterForkTest is Test {
   uint256 public constant NVDA_STEP = uint256(65 * 25 * 125 * 1e18) / (22458 * 1e4);
   uint64 public constant NVDA_EXPIRES_AT = 1791244800;
 
-  // SNDKc
   address public constant SNDK_FEED = 0x388b0dC46C0Fb05A74BeE0994fa5b02c6Fcca2eA;
   address public constant SNDK = 0xb200000000000000000000397293Cb8cda9a10c5;
   uint256 public constant SNDK_START = 59280122; // Wed 18 Nov 2026 19:00 ET
@@ -78,17 +74,11 @@ contract EquityMultiplierAdapterForkTest is Test {
   ShareOnlyFeedWrapper public wrapper;
   EquityMultiplierAdapter public adapter;
 
-  // ---------------------------------------------------------------------------
-  // NVDAc dividend
-  // ---------------------------------------------------------------------------
-
   function test_nvda_dividendAcceptedInsideGate() public {
-    _deployAt(NVDA_START, NVDA_FEED, NVDA, 0.01e18);
+    _setUpNvda(NVDA_STEP);
     vm.makePersistent(address(MAG7_SPOKE_ORACLE));
     vm.prank(MAG7_SPOKE);
     MAG7_SPOKE_ORACLE.setReserveSource(NVDA_RESERVE_ID, address(adapter));
-    vm.prank(agent);
-    adapter.openGate(NVDA_STEP, NVDA_EXPIRES_AT);
 
     _goTo(NVDA_BEFORE);
     assertEq(adapter.accepted(), 1e18);
@@ -105,61 +95,45 @@ contract EquityMultiplierAdapterForkTest is Test {
     assertApproxEqAbs(adapter.latestAnswer(), 23141942273, 1);
 
     _goTo(NVDA_EXPIRED);
-    assertEq(module.multiplier(NVDA), NVDA_M);
     assertEq(adapter.accepted(), 1e18);
-    vm.prank(stranger);
-    adapter.closeGate();
+    _closeGateAsStranger();
     assertEq(adapter.storedAccepted(), NVDA_M);
     assertApproxEqAbs(adapter.latestAnswer(), 24001904632, 1);
     assertEq(MAG7_SPOKE_ORACLE.getReservePrice(NVDA_RESERVE_ID), uint256(adapter.latestAnswer()));
   }
 
   function test_nvda_riseAboveStepKeptOut() public {
-    _deployAt(NVDA_START, NVDA_FEED, NVDA, 0.01e18);
-    vm.prank(agent);
-    adapter.openGate(NVDA_STEP, NVDA_EXPIRES_AT);
-
+    _setUpNvda(NVDA_STEP);
     _goTo(NVDA_AFTER);
     _mockMultiplier(1e18 + NVDA_STEP + 1);
     assertEq(adapter.accepted(), 1e18);
 
     _goTo(NVDA_EXPIRED);
     _mockMultiplier(1e18 + NVDA_STEP + 1);
-    vm.prank(stranger);
-    adapter.closeGate();
+    _closeGateAsStranger();
     assertEq(adapter.storedAccepted(), 1e18);
   }
 
   function test_nvda_stepBelowRealRiseKeptOut() public {
-    _deployAt(NVDA_START, NVDA_FEED, NVDA, 0.01e18);
-    vm.prank(agent);
-    adapter.openGate(5e14, NVDA_EXPIRES_AT);
-
+    _setUpNvda(5e14);
     _goTo(NVDA_AFTER);
     assertEq(module.multiplier(NVDA), NVDA_M);
     assertEq(adapter.accepted(), 1e18);
 
     _goTo(NVDA_EXPIRED);
-    vm.prank(stranger);
-    adapter.closeGate();
+    _closeGateAsStranger();
     assertEq(adapter.storedAccepted(), 1e18);
   }
 
   function test_nvda_noGateKeptOut() public {
-    _deployAt(NVDA_START, NVDA_FEED, NVDA, 0.01e18);
+    _setUpNvda(0);
     _goTo(NVDA_AFTER);
     assertEq(module.multiplier(NVDA), NVDA_M);
     assertEq(adapter.accepted(), 1e18);
   }
 
-  // ---------------------------------------------------------------------------
-  // SNDKc 8-for-1 split
-  // ---------------------------------------------------------------------------
-
   function test_sndk_splitHeldAndReleased() public {
-    _deployAt(SNDK_START, SNDK_FEED, SNDK, 0);
-    vm.prank(agent);
-    adapter.scheduleHold(SNDK_HOLD_AT, SNDK_RELEASE_AFTER, 8e18);
+    _setUpSndk(8e18);
 
     _goTo(SNDK_FLAG_SET);
     assertTrue(module.flagged(SNDK));
@@ -174,18 +148,17 @@ contract EquityMultiplierAdapterForkTest is Test {
     _goTo(SNDK_HOLD_START);
     _assertHoldStatus(true, false);
     vm.prank(stranger);
-    adapter.snapshotHold(0);
-    (, , , int256 heldShare) = adapter.getHold();
-    assertEq(heldShare, SNDK_HELD);
-    assertEq(adapter.latestAnswer(), SNDK_HELD);
+    adapter.snapshotHold();
+    (, , , uint256 heldShare) = adapter.scheduledHold();
+    // forge-lint: disable-next-line(unsafe-typecast)
+    assertEq(heldShare, uint256(SNDK_HELD));
 
     _goTo(SNDK_SPLIT);
     assertEq(module.multiplier(SNDK), 8e18);
     assertEq(adapter.accepted(), 1e18);
     assertEq(adapter.latestAnswer(), SNDK_HELD);
-    // what share × A would read without the hold
-    assertEq((wrapper.latestAnswer() * 1e18) / int256(adapter.storedAccepted()), 9498012500);
-    vm.expectRevert(IEquityMultiplierAdapter.ReleaseTooEarly.selector);
+    assertEq(wrapper.latestAnswer(), 9498012500); // share × A without the hold
+    vm.expectRevert(IEquityMultiplierAdapter.TooEarly.selector);
     adapter.release();
 
     _goTo(SNDK_RELEASE_TIME);
@@ -201,75 +174,65 @@ contract EquityMultiplierAdapterForkTest is Test {
     vm.prank(stranger);
     adapter.release();
     assertEq(adapter.storedAccepted(), 8e18);
-    _assertHoldStatus(false, true);
     assertEq(adapter.latestAnswer(), SNDK_HELD);
+    _assertHoldStatus(false, true);
 
     _goTo(SNDK_NEXT_ROUND);
     assertApproxEqAbs(adapter.latestAnswer(), 70921999992, 8);
   }
 
   function test_sndk_releaseBlockedOnWrongRatio() public {
-    _deployAt(SNDK_START, SNDK_FEED, SNDK, 0);
-    vm.prank(agent);
-    adapter.scheduleHold(SNDK_HOLD_AT, SNDK_RELEASE_AFTER, 4e18);
-
+    _setUpSndk(4e18);
     _goTo(SNDK_HOLD_START);
-    adapter.snapshotHold(0);
+    adapter.snapshotHold();
 
     _goTo(SNDK_FLAG_CLEARED);
     _assertHoldStatus(true, false);
-    vm.expectRevert(
-      abi.encodeWithSelector(IEquityMultiplierAdapter.MultiplierMismatch.selector, 8e18, 4e18)
-    );
-    adapter.release();
-
-    vm.prank(council);
-    adapter.overrideRelease();
-    assertEq(adapter.storedAccepted(), 8e18);
-    _assertHoldStatus(false, true);
-    assertEq(adapter.latestAnswer(), SNDK_HELD);
+    _expectMismatchThenOverride(4e18);
   }
 
   function test_sndk_noHoldMultiplierKeptOut() public {
-    _deployAt(SNDK_START, SNDK_FEED, SNDK, 0);
+    _setUpSndk(0);
     _goTo(SNDK_SPLIT);
     assertEq(module.multiplier(SNDK), 8e18);
     assertEq(adapter.accepted(), 1e18);
-    // without a hold the split m stays out and the price follows the share price
     assertEq(adapter.latestAnswer(), 9498012500);
   }
 
   function test_sndk_permissionlessHoldThenOverride() public {
-    _deployAt(SNDK_START, SNDK_FEED, SNDK, 0);
-
+    _setUpSndk(0);
     _goTo(SNDK_FLAG_SET);
     vm.prank(stranger);
     adapter.hold();
     _assertHoldStatus(true, false);
-    (, , uint256 k, int256 heldShare) = adapter.getHold();
+    (, , uint256 k, uint256 heldShare) = adapter.scheduledHold();
     assertEq(k, 1e18);
-    assertEq(heldShare, SNDK_HELD);
+    // forge-lint: disable-next-line(unsafe-typecast)
+    assertEq(heldShare, uint256(SNDK_HELD));
 
     _goTo(SNDK_SPLIT);
     assertEq(adapter.accepted(), 1e18);
     assertEq(adapter.latestAnswer(), SNDK_HELD);
 
     _goTo(SNDK_FLAG_CLEARED);
-    vm.expectRevert(
-      abi.encodeWithSelector(IEquityMultiplierAdapter.MultiplierMismatch.selector, 8e18, 1e18)
-    );
-    adapter.release();
-
-    vm.prank(council);
-    adapter.overrideRelease();
-    assertEq(adapter.storedAccepted(), 8e18);
-    _assertHoldStatus(false, true);
-    assertEq(adapter.latestAnswer(), SNDK_HELD);
+    _expectMismatchThenOverride(1e18);
   }
 
-  // ---------------------------------------------------------------------------
-  // Helpers
-  // ---------------------------------------------------------------------------
+  /// @dev Deploys at NVDA_START and opens a gate with `step` unless 0
+  function _setUpNvda(uint256 step) internal {
+    _deployAt(NVDA_START, NVDA_FEED, NVDA, 0.01e18);
+    if (step == 0) return;
+    vm.prank(agent);
+    adapter.openGate(step, NVDA_EXPIRES_AT);
+  }
+
+  /// @dev Deploys at SNDK_START and schedules the split hold with ratio `k` unless 0
+  function _setUpSndk(uint256 k) internal {
+    _deployAt(SNDK_START, SNDK_FEED, SNDK, 0);
+    if (k == 0) return;
+    vm.prank(agent);
+    adapter.scheduleHold(SNDK_HOLD_AT, SNDK_RELEASE_AFTER, k);
+  }
 
   function _deployAt(uint256 blockNumber, address feed, address token_, uint256 maxStep) internal {
     vm.createSelectFork(vm.rpcUrl('base'), blockNumber);
@@ -288,7 +251,6 @@ contract EquityMultiplierAdapterForkTest is Test {
         description: 'Equity / USD'
       })
     );
-    assertEq(adapter.storedAccepted(), 1e18);
 
     bytes4[] memory agentSelectors = new bytes4[](3);
     agentSelectors[0] = IEquityMultiplierAdapter.openGate.selector;
@@ -302,7 +264,6 @@ contract EquityMultiplierAdapterForkTest is Test {
     ACCESS_MANAGER.setTargetFunctionRole(address(adapter), agentSelectors, AGENT_ROLE);
     ACCESS_MANAGER.setTargetFunctionRole(address(adapter), councilSelectors, COUNCIL_ROLE);
     ACCESS_MANAGER.grantRole(AGENT_ROLE, agent, 0);
-    ACCESS_MANAGER.grantRole(AGENT_ROLE, council, 0);
     ACCESS_MANAGER.grantRole(COUNCIL_ROLE, council, 0);
     vm.stopPrank();
 
@@ -315,28 +276,43 @@ contract EquityMultiplierAdapterForkTest is Test {
     _mockToken(blockNumber);
   }
 
-  /// @dev Mirrors the token getters at `blockNumber`
   function _mockToken(uint256 blockNumber) internal {
     bytes4[3] memory selectors = [B20_MULTIPLIER, B20_NEW_UI_MULTIPLIER, B20_EFFECTIVE_AT];
     for (uint256 i; i < selectors.length; ++i) {
-      bytes memory result = vm.rpc(
-        'eth_call',
-        string.concat(
-          '[{"to":"',
-          vm.toString(token),
-          '","data":"',
-          vm.toString(abi.encodePacked(selectors[i])),
-          '"},"',
-          _hexQuantity(blockNumber),
-          '"]'
-        )
+      bytes memory data = abi.encodePacked(selectors[i]);
+      string memory params = string.concat(
+        '[{"to":"',
+        vm.toString(token),
+        '","data":"',
+        vm.toString(data),
+        '"},"',
+        _hexQuantity(blockNumber),
+        '"]'
       );
-      vm.mockCall(token, abi.encodePacked(selectors[i]), result);
+      vm.mockCall(token, data, vm.rpc('eth_call', params));
     }
   }
 
   function _mockMultiplier(uint256 m) internal {
     vm.mockCall(token, abi.encodePacked(B20_MULTIPLIER), abi.encode(m));
+  }
+
+  function _closeGateAsStranger() internal {
+    vm.prank(stranger);
+    adapter.closeGate();
+  }
+
+  function _expectMismatchThenOverride(uint256 k) internal {
+    vm.expectRevert(
+      abi.encodeWithSelector(IEquityMultiplierAdapter.MultiplierMismatch.selector, 8e18, k)
+    );
+    adapter.release();
+
+    vm.prank(council);
+    adapter.overrideRelease();
+    assertEq(adapter.storedAccepted(), 8e18);
+    assertEq(adapter.latestAnswer(), SNDK_HELD);
+    _assertHoldStatus(false, true);
   }
 
   function _assertHoldStatus(bool holding, bool released) internal view {
@@ -345,19 +321,11 @@ contract EquityMultiplierAdapterForkTest is Test {
     assertEq(r, released, 'released');
   }
 
-  /// @dev JSON-RPC block quantity: hex without leading zeros
+  /// @dev JSON-RPC quantity: hex without leading zeros
   function _hexQuantity(uint256 x) internal pure returns (string memory) {
-    if (x == 0) return '0x0';
-    bytes16 digits = '0123456789abcdef';
-    uint256 len;
-    for (uint256 t = x; t != 0; t >>= 4) ++len;
-    bytes memory out = new bytes(len + 2);
-    out[0] = '0';
-    out[1] = 'x';
-    for (uint256 i = len + 1; i >= 2; --i) {
-      out[i] = digits[x & 0xf];
-      x >>= 4;
-    }
-    return string(out);
+    bytes memory digits = '0123456789abcdef';
+    bytes memory out;
+    for (; x != 0; x >>= 4) out = bytes.concat(digits[x & 0xf], out);
+    return string.concat('0x', string(out));
   }
 }

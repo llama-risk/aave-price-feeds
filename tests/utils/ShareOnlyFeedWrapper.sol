@@ -5,10 +5,8 @@ import {AggregatorInterface} from '../../src/interfaces/AggregatorInterface.sol'
 import {IB20OracleRegistry} from '../../src/interfaces/IB20OracleRegistry.sol';
 
 /**
- * @dev Test only. Stands in for a Chainlink share-only feed, which Base does not have yet:
- * the Coinbase feed (share price × issuer multiplier) divided by the registry's current multiplier.
- * Historical rounds are divided by today's multiplier too, which is wrong across a multiplier
- * change: that is why the SNDK fork test snapshots the held share price when the hold starts.
+ * @dev Stands in for a Chainlink share-only feed, which Base lacks: the Coinbase feed ÷ the registry's m.
+ * Past rounds are divided by today's m too, so they are wrong across a multiplier change.
  */
 contract ShareOnlyFeedWrapper {
   AggregatorInterface public immutable FEED;
@@ -23,10 +21,6 @@ contract ShareOnlyFeedWrapper {
 
   function decimals() external view returns (uint8) {
     return FEED.decimals();
-  }
-
-  function description() external view returns (string memory) {
-    return FEED.description();
   }
 
   function latestAnswer() external view returns (int256) {

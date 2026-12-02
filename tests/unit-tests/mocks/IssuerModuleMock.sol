@@ -6,11 +6,7 @@ import {IIssuerModule} from '../../../src/interfaces/IIssuerModule.sol';
 contract IssuerModuleMock is IIssuerModule {
   uint256 internal _multiplier;
   bool internal _flagged;
-  uint256 internal _stagedM;
-  uint64 internal _stagedAt;
-  bool public multiplierReverts;
-  bool public flaggedReverts;
-  address public lastToken;
+  bool public reverts;
 
   constructor(uint256 multiplier_) {
     _multiplier = multiplier_;
@@ -24,29 +20,19 @@ contract IssuerModuleMock is IIssuerModule {
     _flagged = flagged_;
   }
 
-  function setStaged(uint256 m, uint64 at) external {
-    (_stagedM, _stagedAt) = (m, at);
-  }
-
-  function setMultiplierReverts(bool reverts_) external {
-    multiplierReverts = reverts_;
-  }
-
-  function setFlaggedReverts(bool reverts_) external {
-    flaggedReverts = reverts_;
+  function setReverts(bool reverts_) external {
+    reverts = reverts_;
   }
 
   function multiplier(address) external view returns (uint256) {
-    require(!multiplierReverts, 'MULTIPLIER_REVERTS');
+    require(!reverts, 'MODULE_REVERTS');
     return _multiplier;
   }
 
-  function staged(address) external view returns (uint256, uint64) {
-    return (_stagedM, _stagedAt);
-  }
-
   function flagged(address) external view returns (bool) {
-    require(!flaggedReverts, 'FLAGGED_REVERTS');
+    require(!reverts, 'MODULE_REVERTS');
     return _flagged;
   }
+
+  function staged(address) external pure returns (uint256, uint64) {}
 }
