@@ -55,6 +55,7 @@ contract EquityMultiplierAdapterTest is Test {
 
     assertEq(address(a.SHARE_FEED()), address(feed));
     assertEq(address(a.ISSUER_MODULE()), address(module));
+    assertEq(a.issuerModule(), address(module));
     assertEq(a.TOKEN(), token);
     assertEq(a.MAX_STEP(), MAX_STEP);
     assertEq(a.authority(), address(manager));
@@ -98,8 +99,17 @@ contract EquityMultiplierAdapterTest is Test {
     module.setReverts(true);
     assertEq(adapter.latestAnswer(), SHARE);
     module.setReverts(false);
+    vm.mockCallRevert(address(module), abi.encodeCall(module.flagged, (token)), '');
+    assertEq(adapter.latestAnswer(), SHARE);
+    vm.clearMockedCalls();
     module.setMultiplier(0);
     assertEq(adapter.latestAnswer(), SHARE);
+
+    module.setMultiplier(0.5e18);
+    feed.setLatestAnswer(1);
+    EquityMultiplierAdapter tiny = _deploy(MAX_STEP);
+    vm.expectRevert(IEquityMultiplierAdapter.InvalidSharePrice.selector);
+    tiny.latestAnswer();
     feed.setLatestAnswer(-1);
     vm.expectRevert(IEquityMultiplierAdapter.InvalidSharePrice.selector);
     adapter.latestAnswer();
@@ -316,6 +326,24 @@ contract EquityMultiplierAdapterTest is Test {
 
     feed.setPhase(2);
     feed.pushRound(30e8, at + 66);
+    vm.expectRevert(IEquityMultiplierAdapter.HeldShareUnavailable.selector);
+    adapter.latestAnswer();
+  }
+
+  function test_heldPrice_badRounds() public {
+    uint256 at = _scheduleHold(8e18);
+    feed.pushRound(0, at);
+    feed.pushRound(30e8, at + 1);
+    vm.warp(at + 1 hours);
+    vm.expectRevert(IEquityMultiplierAdapter.InvalidSharePrice.selector);
+    adapter.latestAnswer();
+
+    feed.pushRound(30e8, 0);
+    feed.pushRound(30e8, at + 2);
+    vm.expectRevert(IEquityMultiplierAdapter.HeldShareUnavailable.selector);
+    adapter.latestAnswer();
+
+    vm.mockCallRevert(address(feed), abi.encodeWithSelector(feed.getRoundData.selector), '');
     vm.expectRevert(IEquityMultiplierAdapter.HeldShareUnavailable.selector);
     adapter.latestAnswer();
   }
