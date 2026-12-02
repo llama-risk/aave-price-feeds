@@ -10,80 +10,46 @@ import {IEquityMultiplierAdapter} from '../../interfaces/IEquityMultiplierAdapte
 /**
  * @title EquityMultiplierAdapter
  * @author LlamaRisk
- * @notice Price adapter for a tokenized equity: Chainlink share-only price × A, the accepted
- * issuer multiplier. The issuer's multiplier m becomes A in three ways only:
- * - a dividend, inside a gate the adapter agent opened (A < m ≤ A × (1 + step));
- * - a split, through a scheduled hold and a permissionless release();
- * - a Council override.
- * @dev Access through the Aave v4 AccessManager. Agent role: openGate, closeGate, scheduleHold.
- * Council role: cancelHold, overrideRelease. The Council is the caller that can call cancelHold
- * immediately.
+ * @notice Prices a tokenized equity as share price × A, the accepted issuer multiplier.
+ * The issuer's multiplier m becomes A only inside a dividend gate, through a split hold's release,
+ * or by a Council override.
  */
-// Windows are hours to days long, a few seconds of timestamp drift do not matter
-// forge-lint: disable-start(block-timestamp)
 contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
+  struct Gate {
+    uint256 step;
+    uint256 openedAt;
+    uint256 expiresAt; // 0 when closed
+  }
+
+  struct Hold {
+    uint256 at; // 0 when none
+    uint256 releaseAfter;
+    uint256 k;
+    uint256 heldShare; // 0 until snapshotted
+  }
+
+  uint256 public constant MAX_STEP_CEILING = 0.01e18;
+  uint256 public constant MIN_GATE_GAP = 20 days;
+  uint256 public constant MAX_GATE_DURATION = 7 days;
+  uint256 public constant MAX_HOLD_DURATION = 4 days;
+  uint256 public constant MIN_HOLD_NOTICE = 24 hours;
+  uint256 public constant RELEASE_BAND = 0.15e18;
+  uint256 public constant RATIO_TOLERANCE = 1e14;
+  uint256 public constant MAX_ROUND_WALK = 64;
   uint256 internal constant WAD = 1e18;
 
-  /// @inheritdoc IEquityMultiplierAdapter
-  uint256 public constant MAX_STEP_CEILING = 0.01e18;
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  uint256 public constant MIN_GATE_GAP = 20 days;
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  uint256 public constant MAX_GATE_DURATION = 7 days;
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  uint256 public constant MAX_HOLD_DURATION = 4 days;
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  uint256 public constant MIN_HOLD_NOTICE = 24 hours;
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  uint256 public constant RELEASE_BAND = 0.15e18;
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  uint256 public constant RATIO_TOLERANCE = 1e14;
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  uint256 public constant MAX_ROUND_WALK = 64;
-
-  /// @inheritdoc IEquityMultiplierAdapter
+  AggregatorInterface public immutable SHARE_FEED;
+  IIssuerModule public immutable ISSUER_MODULE;
+  address public immutable TOKEN;
   uint256 public immutable MAX_STEP;
+  uint8 public immutable DECIMALS;
 
-  AggregatorInterface internal immutable _SHARE_FEED;
-  IIssuerModule internal immutable _ISSUER_MODULE;
-  address internal immutable _TOKEN;
-  uint8 internal immutable _DECIMALS;
-
-  /**
-   * @dev Dividend gate, open iff expiresAt != 0. openedAt survives a close for the gap check
-   */
-  struct Gate {
-    uint64 openedAt;
-    uint64 expiresAt;
-    uint128 step;
-  }
-
-  /**
-   * @dev Hold record, exists iff at != 0. heldShare 0 means not cached yet
-   */
-  struct Hold {
-    uint64 at;
-    uint64 releaseAfter;
-    uint128 k;
-    int256 heldShare;
-  }
-
-  string internal _description;
-  uint256 internal _accepted;
-  Gate internal _gate;
-  Hold internal _hold;
+  uint256 public storedAccepted;
+  Gate public gate;
+  Hold public scheduledHold;
   bool internal _lastHoldReleased;
+  string internal _description;
 
-  /**
-   * @param params parameters to create the adapter
-   */
   constructor(EquityMultiplierAdapterParams memory params) AccessManaged(params.authority) {
     if (
       params.authority == address(0) ||
@@ -91,34 +57,36 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
       params.issuerModule == address(0) ||
       params.token == address(0)
     ) revert ZeroAddress();
-    if (params.maxStep > MAX_STEP_CEILING) revert InvalidMaxStep();
+    if (params.maxStep > MAX_STEP_CEILING) revert InvalidGate();
 
-    _SHARE_FEED = AggregatorInterface(params.shareFeed);
-    _ISSUER_MODULE = IIssuerModule(params.issuerModule);
-    _TOKEN = params.token;
+    SHARE_FEED = AggregatorInterface(params.shareFeed);
+    ISSUER_MODULE = IIssuerModule(params.issuerModule);
+    TOKEN = params.token;
     MAX_STEP = params.maxStep;
-    _DECIMALS = AggregatorInterface(params.shareFeed).decimals();
+    DECIMALS = SHARE_FEED.decimals();
     _description = params.description;
 
-    uint256 m = IIssuerModule(params.issuerModule).multiplier(params.token);
+    uint256 m = ISSUER_MODULE.multiplier(TOKEN);
     if (m == 0) revert InvalidMultiplier();
-    if (IIssuerModule(params.issuerModule).flagged(params.token)) revert IssuerFlagged();
+    if (ISSUER_MODULE.flagged(TOKEN)) revert IssuerFlagged();
     _share();
-
-    _accepted = m;
-    emit AcceptedUpdated(0, m);
+    _setAccepted(m);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function latestAnswer() external view returns (int256) {
-    Hold memory h = _hold;
-    if (_holding(h)) return _price(_heldShare(h), _accepted);
-    return _price(_share(), _gated(false));
+    Hold memory h = scheduledHold;
+    uint256 price = _holding(h)
+      ? (_heldShare(h) * storedAccepted) / WAD
+      : (_share() * _gated(false)) / WAD;
+    if (price == 0) revert InvalidSharePrice();
+    // forge-lint: disable-next-line(unsafe-typecast)
+    return int256(price);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function decimals() external view returns (uint8) {
-    return _DECIMALS;
+    return DECIMALS;
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
@@ -133,164 +101,110 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
 
   /// @inheritdoc IEquityMultiplierAdapter
   function holdStatus() external view returns (bool holding, bool released) {
-    return (_holding(_hold), _lastHoldReleased);
+    return (_holding(scheduledHold), _lastHoldReleased);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function issuerModule() external view returns (address) {
-    return address(_ISSUER_MODULE);
-  }
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  function shareFeed() external view returns (address) {
-    return address(_SHARE_FEED);
-  }
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  function token() external view returns (address) {
-    return _TOKEN;
-  }
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  function storedAccepted() external view returns (uint256) {
-    return _accepted;
-  }
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  function getGate() external view returns (uint256 step, uint64 openedAt, uint64 expiresAt) {
-    Gate memory g = _gate;
-    return (g.step, g.openedAt, g.expiresAt);
-  }
-
-  /// @inheritdoc IEquityMultiplierAdapter
-  function getHold()
-    external
-    view
-    returns (uint64 at, uint64 releaseAfter, uint256 k, int256 heldShare)
-  {
-    Hold memory h = _hold;
-    return (h.at, h.releaseAfter, h.k, h.heldShare);
+    return address(ISSUER_MODULE);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function openGate(uint256 step, uint64 expiresAt) external restricted {
-    Gate memory g = _gate;
+    Gate memory g = gate;
     if (g.expiresAt != 0) revert GateAlreadyOpen();
-    if (step == 0 || step > MAX_STEP) revert InvalidStep();
-    if (expiresAt <= block.timestamp || expiresAt > block.timestamp + MAX_GATE_DURATION) {
-      revert InvalidExpiry();
-    }
     if (
-      g.openedAt != 0 &&
-      block.timestamp < uint256(g.openedAt) + MIN_GATE_GAP &&
-      !_isCouncil(_msgSender())
-    ) revert GateTooSoon(uint256(g.openedAt) + MIN_GATE_GAP);
+      step == 0 ||
+      step > MAX_STEP ||
+      expiresAt <= block.timestamp ||
+      expiresAt > block.timestamp + MAX_GATE_DURATION
+    ) revert InvalidGate();
+    if (g.openedAt != 0 && block.timestamp < g.openedAt + MIN_GATE_GAP && !_isCouncil(_msgSender()))
+      revert GateTooSoon();
 
-    // casting to 'uint128' is safe because step ≤ MAX_STEP ≤ MAX_STEP_CEILING
-    // forge-lint: disable-next-line(unsafe-typecast)
-    _gate = Gate({openedAt: uint64(block.timestamp), expiresAt: expiresAt, step: uint128(step)});
+    gate = Gate(step, block.timestamp, expiresAt);
     emit GateOpened(step, expiresAt);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function closeGate() external {
-    Gate memory g = _gate;
-    if (g.expiresAt == 0) revert NoGate();
-    if (block.timestamp < g.expiresAt) _checkCanCall(_msgSender(), _msgData());
+    if (gate.expiresAt == 0) revert NoGate();
+    if (block.timestamp < gate.expiresAt) _checkCanCall(_msgSender(), _msgData());
 
     uint256 m = _gated(true);
-    if (m != _accepted) _setAccepted(m);
+    if (m != storedAccepted) _setAccepted(m);
     _closeGate();
     emit GateClosed(m);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function scheduleHold(uint64 at, uint64 releaseAfter, uint256 k) external restricted {
-    if (_hold.at != 0) revert HoldAlreadyScheduled();
+    if (scheduledHold.at != 0) revert HoldAlreadyScheduled();
     if (
       k == 0 ||
-      k > type(uint128).max ||
       releaseAfter < at ||
-      uint256(releaseAfter) > uint256(at) + MAX_HOLD_DURATION ||
+      releaseAfter > at + MAX_HOLD_DURATION ||
       at < block.timestamp ||
       (at < block.timestamp + MIN_HOLD_NOTICE && !_isCouncil(_msgSender()))
-    ) revert InvalidHoldParams();
+    ) revert InvalidHold();
 
-    // casting to 'uint128' is safe because k ≤ type(uint128).max is checked above
-    // forge-lint: disable-next-line(unsafe-typecast)
-    _hold = Hold({at: at, releaseAfter: releaseAfter, k: uint128(k), heldShare: 0});
-    _lastHoldReleased = false;
-    emit HoldScheduled(at, releaseAfter, k);
+    _startHold(at, releaseAfter, k, 0);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function hold() external {
-    if (_hold.at != 0) revert HoldAlreadyScheduled();
+    if (scheduledHold.at != 0) revert HoldAlreadyScheduled();
     (bool ok, , bool flag) = _readIssuer();
     if (!ok || !flag) revert IssuerNotFlagged();
 
-    int256 share = _share();
-    uint64 nowTs = uint64(block.timestamp);
-    // forge-lint: disable-next-line(unsafe-typecast)
-    _hold = Hold({at: nowTs, releaseAfter: nowTs, k: uint128(WAD), heldShare: share});
-    _lastHoldReleased = false;
-    emit HoldStarted(nowTs, share);
+    uint256 share = _share();
+    _startHold(block.timestamp, block.timestamp, WAD, share);
+    emit HoldSnapshotted(share);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
-  function snapshotHold(uint80 roundIdHint) external {
-    Hold memory h = _hold;
+  function snapshotHold() external {
+    Hold memory h = scheduledHold;
     if (h.at == 0) revert NoHold();
-    if (block.timestamp < h.at) revert HoldNotStarted();
+    if (block.timestamp < h.at) revert TooEarly();
     if (h.heldShare != 0) revert AlreadySnapshotted();
 
-    int256 share;
-    uint80 roundId;
-    if (roundIdHint == 0) {
-      (share, roundId) = _shareAt(h.at);
-    } else {
-      share = _verifyHint(roundIdHint, h.at);
-      roundId = roundIdHint;
-    }
-
-    _hold.heldShare = share;
-    emit HoldSnapshotted(roundId, share);
+    uint256 share = _shareAt(h.at);
+    scheduledHold.heldShare = share;
+    emit HoldSnapshotted(share);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function release() external {
-    Hold memory h = _hold;
+    Hold memory h = scheduledHold;
     if (h.at == 0) revert NoHold();
-    if (block.timestamp < h.at) revert HoldNotStarted();
-    if (block.timestamp < h.releaseAfter) revert ReleaseTooEarly();
+    if (block.timestamp < h.releaseAfter) revert TooEarly();
 
     (bool ok, uint256 m, bool flag) = _readIssuer();
     if (!ok) revert IssuerUnreadable();
     if (flag) revert IssuerFlagged();
 
-    uint256 a = _accepted;
+    uint256 a = storedAccepted;
     uint256 expected = (a * h.k) / WAD;
     if (_absDiff(m, expected) * WAD > expected * RATIO_TOLERANCE) {
       revert MultiplierMismatch(m, expected);
     }
 
-    uint256 heldPrice = (uint256(_heldShare(h)) * a) / WAD;
-    uint256 newPrice = (uint256(_share()) * m) / WAD;
+    uint256 heldPrice = (_heldShare(h) * a) / WAD;
+    uint256 newPrice = (_share() * m) / WAD;
     if (_absDiff(newPrice, heldPrice) * WAD > heldPrice * RELEASE_BAND) {
       revert PriceOutsideBand(newPrice, heldPrice);
     }
 
     _setAccepted(m);
-    delete _hold;
-    _lastHoldReleased = true;
+    _endHold(true);
     emit HoldReleased(m);
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
   function cancelHold() external restricted {
-    if (_hold.at == 0) revert NoHold();
-    delete _hold;
-    _lastHoldReleased = false;
+    if (scheduledHold.at == 0) revert NoHold();
+    _endHold(false);
     emit HoldCancelled();
   }
 
@@ -300,179 +214,106 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
     if (!ok) revert IssuerUnreadable();
 
     _setAccepted(m);
-    if (_hold.at != 0) {
-      delete _hold;
-      _lastHoldReleased = true;
-    }
+    if (scheduledHold.at != 0) _endHold(true);
     _closeGate();
-    emit ReleaseOverridden(m);
   }
 
-  /**
-   * @notice Reads the issuer without reverting
-   * @return ok false if a module call reverted or m is 0
-   * @return m the issuer's multiplier
-   * @return flag the issuer's flag
-   */
+  /// @dev Never reverts: a failing module reads as not ok
   function _readIssuer() internal view returns (bool ok, uint256 m, bool flag) {
-    try _ISSUER_MODULE.multiplier(_TOKEN) returns (uint256 m_) {
+    try ISSUER_MODULE.multiplier(TOKEN) returns (uint256 m_) {
       m = m_;
     } catch {
       return (false, 0, false);
     }
-    try _ISSUER_MODULE.flagged(_TOKEN) returns (bool f) {
-      flag = f;
+    try ISSUER_MODULE.flagged(TOKEN) returns (bool flag_) {
+      flag = flag_;
     } catch {
       return (false, 0, false);
     }
     ok = m != 0;
   }
 
-  /**
-   * @notice Live share price, reverts if ≤ 0
-   */
-  function _share() internal view returns (int256 s) {
-    s = _SHARE_FEED.latestAnswer();
-    if (s <= 0) revert InvalidSharePrice();
+  function _share() internal view returns (uint256) {
+    int256 share = SHARE_FEED.latestAnswer();
+    if (share <= 0) revert InvalidSharePrice();
+    return uint256(share);
   }
 
-  /**
-   * @notice Whether a hold is in force: started and not lapsed
-   */
-  function _holding(Hold memory h) internal view returns (bool) {
-    return
-      h.at != 0 && block.timestamp >= h.at && block.timestamp < uint256(h.at) + MAX_HOLD_DURATION;
-  }
-
-  /**
-   * @notice Whether m is a rise over a within the step
-   */
-  function _withinStep(uint256 a, uint256 m, uint256 step) internal pure returns (bool) {
-    return m > a && m <= a + (a * step) / WAD;
-  }
-
-  /**
-   * @notice A, or m if it passes the open gate
-   * @param ignoreExpiry treat an expired gate as open (closeGate)
-   */
-  function _gated(bool ignoreExpiry) internal view returns (uint256 a) {
-    a = _accepted;
-    Gate memory g = _gate;
-    if (g.expiresAt == 0 || (!ignoreExpiry && block.timestamp >= g.expiresAt)) return a;
-    if (_holding(_hold)) return a;
-    (bool ok, uint256 m, bool flag) = _readIssuer();
-    if (ok && !flag && _withinStep(a, m, g.step)) return m;
-  }
-
-  /**
-   * @notice share × multiplier, reverts if 0
-   */
-  function _price(int256 share, uint256 mult) internal pure returns (int256) {
-    // casting to 'uint256' is safe because callers pass share > 0
-    // forge-lint: disable-next-line(unsafe-typecast)
-    uint256 p = (uint256(share) * mult) / WAD;
-    if (p == 0) revert InvalidSharePrice();
-    // casting to 'int256' is safe because share * mult < 2^256 bounds p below 2^256 / WAD
-    // forge-lint: disable-next-line(unsafe-typecast)
-    return int256(p);
-  }
-
-  /**
-   * @notice Share price of the newest round with updatedAt ≤ t, walking back from the latest
-   * round at most MAX_ROUND_WALK rounds and never across a phase
-   */
-  function _shareAt(uint64 t) internal view returns (int256 answer, uint80 roundId) {
-    uint256 updatedAt;
-    (roundId, answer, , updatedAt, ) = _SHARE_FEED.latestRoundData();
+  /// @dev Share price of the last round at or before t, walking back within the current phase
+  function _shareAt(uint256 t) internal view returns (uint256) {
+    (uint80 roundId, int256 answer, , uint256 updatedAt, ) = SHARE_FEED.latestRoundData();
     for (uint256 i; updatedAt > t; ++i) {
-      // the low 64 bits of a proxy round id are the aggregator round id within the phase
       // forge-lint: disable-next-line(unsafe-typecast)
       if (i == MAX_ROUND_WALK || uint64(roundId) <= 1) revert HeldShareUnavailable();
-      --roundId;
-      try _SHARE_FEED.getRoundData(roundId) returns (
+      try SHARE_FEED.getRoundData(--roundId) returns (
         uint80,
-        int256 answer_,
+        int256 a,
         uint256,
-        uint256 updatedAt_,
+        uint256 u,
         uint80
       ) {
-        (answer, updatedAt) = (answer_, updatedAt_);
+        (answer, updatedAt) = (a, u);
       } catch {
         revert HeldShareUnavailable();
       }
       if (updatedAt == 0) revert HeldShareUnavailable();
     }
     if (answer <= 0) revert InvalidSharePrice();
+    return uint256(answer);
   }
 
-  /**
-   * @notice Checks a round hint is the newest round of the current phase with updatedAt ≤ t
-   * @return share the hinted round's answer
-   */
-  function _verifyHint(uint80 hint, uint64 t) internal view returns (int256 share) {
-    (uint80 latestId, , , , ) = _SHARE_FEED.latestRoundData();
-    if (hint > latestId || hint >> 64 != latestId >> 64) revert InvalidRoundHint();
-
-    uint256 updatedAt;
-    (share, updatedAt) = _roundData(hint);
-    if (updatedAt == 0 || updatedAt > t || share <= 0) revert InvalidRoundHint();
-
-    if (hint != latestId) {
-      (, uint256 nextUpdatedAt) = _roundData(hint + 1);
-      // a later round also at or before t means the hint is too old; a missing one means it is latest
-      if (nextUpdatedAt != 0 && nextUpdatedAt <= t) revert InvalidRoundHint();
-    }
+  function _heldShare(Hold memory h) internal view returns (uint256) {
+    return h.heldShare != 0 ? h.heldShare : _shareAt(h.at);
   }
 
-  /**
-   * @notice Round answer and updatedAt, zeros if the round is missing or the read reverts
-   */
-  function _roundData(uint80 roundId) internal view returns (int256 answer, uint256 updatedAt) {
-    try _SHARE_FEED.getRoundData(roundId) returns (
-      uint80,
-      int256 answer_,
-      uint256,
-      uint256 updatedAt_,
-      uint80
-    ) {
-      return (answer_, updatedAt_);
-    } catch {
-      return (0, 0);
-    }
+  /// @dev A hold is in force from its start for at most MAX_HOLD_DURATION
+  function _holding(Hold memory h) internal view returns (bool) {
+    return h.at != 0 && block.timestamp >= h.at && block.timestamp < h.at + MAX_HOLD_DURATION;
   }
 
-  /**
-   * @notice Cached held share, or the walk-back value if not cached
-   */
-  function _heldShare(Hold memory h) internal view returns (int256 s) {
-    if (h.heldShare != 0) return h.heldShare;
-    (s, ) = _shareAt(h.at);
+  /// @dev A, or m if the gate admits it. closeGate ignores the expiry
+  function _gated(bool ignoreExpiry) internal view returns (uint256) {
+    uint256 a = storedAccepted;
+    Gate memory g = gate;
+    if (g.expiresAt == 0 || (!ignoreExpiry && block.timestamp >= g.expiresAt)) return a;
+    if (_holding(scheduledHold)) return a;
+
+    (bool ok, uint256 m, bool flag) = _readIssuer();
+    return ok && !flag && m > a && m <= a + (a * g.step) / WAD ? m : a;
   }
 
-  /**
-   * @notice Whether the caller can call cancelHold immediately
-   */
+  /// @dev The Council is whoever can call cancelHold without delay
   function _isCouncil(address caller) internal view returns (bool immediate) {
     (immediate, ) = AuthorityUtils.canCallWithDelay(
       authority(),
       caller,
       address(this),
-      IEquityMultiplierAdapter.cancelHold.selector
+      this.cancelHold.selector
     );
   }
 
-  function _setAccepted(uint256 m) internal {
-    emit AcceptedUpdated(_accepted, m);
-    _accepted = m;
+  function _startHold(uint256 at, uint256 releaseAfter, uint256 k, uint256 heldShare) internal {
+    scheduledHold = Hold(at, releaseAfter, k, heldShare);
+    _lastHoldReleased = false;
+    emit HoldScheduled(at, releaseAfter, k);
+  }
+
+  function _endHold(bool released) internal {
+    delete scheduledHold;
+    _lastHoldReleased = released;
   }
 
   function _closeGate() internal {
-    _gate.expiresAt = 0;
-    _gate.step = 0;
+    gate.expiresAt = 0;
+    gate.step = 0;
+  }
+
+  function _setAccepted(uint256 m) internal {
+    emit AcceptedUpdated(storedAccepted, m);
+    storedAccepted = m;
   }
 
   function _absDiff(uint256 x, uint256 y) internal pure returns (uint256) {
     return x > y ? x - y : y - x;
   }
 }
-// forge-lint: disable-end(block-timestamp)

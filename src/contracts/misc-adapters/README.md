@@ -34,43 +34,19 @@ if (assetPrice > maxPrice) return maxPrice
 
 ## EquityMultiplierAdapter
 
-Prices a tokenized stock for Aave v4 as the Chainlink share-only price times A, the accepted issuer multiplier.
+Prices a tokenized equity for Aave v4 as the Chainlink share-only price times A, the accepted issuer multiplier.
 
 ```text
-price = share_price × A / 1e18
+price = share_price × A
 ```
 
-The issuer's multiplier m (dividends reinvested, splits) is read through an `IIssuerModule` fixed at deploy. [`CoinbaseB20IssuerModule`](./CoinbaseB20IssuerModule.sol) wraps Coinbase's B20 oracle registry (m and the pause flag) and the token's scheduled update (staged m) on Base. A new issuer needs only a new module.
+The issuer's multiplier m is read through an `IIssuerModule` ([`CoinbaseB20IssuerModule`](./CoinbaseB20IssuerModule.sol) on Base). m becomes A only:
 
-m becomes A in three ways only. Any other change in m stays out of the price.
+- inside a dividend gate the adapter agent opens: `A < m ≤ A × (1 + step)`, step ≤ 1%, one gate per 20 days;
+- through `release()` of a split hold the adapter agent schedules: issuer flag off, `m = A × k` within 1 bp, price within 15% of the held price;
+- by a Council `overrideRelease()`.
 
-| Path     | Condition                                                                                                             | Triggered by                                                     |
-| -------- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| Dividend | Gate open, issuer flag off, not holding, `A < m ≤ A × (1 + step)`                                                     | Adapter agent opens the gate; `closeGate()` saves A = m          |
-| Split    | Hold scheduled, release time passed, issuer flag off, `m = A × k` within 1 bp, new price within 15% of the held price | Adapter agent schedules; anyone calls `release()`                |
-| Override | Issuer readable                                                                                                       | Council calls `overrideRelease()`: A = m, ends any hold and gate |
-
-While a hold is in force the price is the held share price × A, whatever the live share price and m. The held share price is the share feed round in effect at the hold start: the read walks back at most 64 rounds within a phase, and `snapshotHold(roundIdHint)` caches it (anyone, hint 0 walks, a non-zero hint is checked in O(1)). Anyone can also start an immediate hold with `hold()` while the issuer flag is on (k = 1, so a changed m then needs the Council).
-
-**Bounds**
-
-- Dividend step: `0 < step ≤ MAX_STEP`, `MAX_STEP` per asset at deploy, at most 1% (`MAX_STEP_CEILING`), 0 for non-payers
-- Gate: expires within 7 days, one at a time, 20 days between openings (Council exempt). Before expiry only the agent closes it, after expiry anyone
-- Hold: starts at least 24 h ahead for the agent (any time from now for the Council), release allowed from `releaseAfter ≤ at + 4 days`, lapses for reads 4 days after the start; the record stays until `release()`, `cancelHold()` or `overrideRelease()`
-
-**Access** (Aave v4 `AccessManager`, OZ `AccessManaged`)
-
-- Agent role: `openGate`, `closeGate` (before expiry), `scheduleHold`; the Council also holds it
-- Council role: `cancelHold`, `overrideRelease`. The Council is the caller that can call `cancelHold` immediately
-- Anyone: `hold`, `release`, `snapshotHold`, `closeGate` at or after expiry
-- Unmapped selectors default to the AccessManager admin role, so the adapter fails closed until governance runs `setTargetFunctionRole` for both roles (execution delay 0)
-
-**Failure behaviour**
-
-- Share feed reverts: the read reverts. Share price ≤ 0: reverts `InvalidSharePrice`
-- Issuer module reverts, or m = 0: the read keeps share × A; `release()` and `overrideRelease()` revert `IssuerUnreadable`
-- Held share price not found within 64 rounds or across a phase: the held read reverts `HeldShareUnavailable` until someone calls `snapshotHold` with a round hint
-- `decimals()` are the share feed's; there is no `latestRoundData()`
+During a hold the price is the held share price × A, for at most 4 days. Access goes through the Aave v4 AccessManager.
 
 ## FixedPriceAdapter
 
