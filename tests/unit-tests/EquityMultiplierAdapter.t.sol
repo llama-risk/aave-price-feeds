@@ -314,20 +314,37 @@ contract EquityMultiplierAdapterTest is Test {
     adapter.snapshotHold();
   }
 
-  function test_heldPrice_walkFailure() public {
+  function test_heldPrice_manyRoundsLate() public {
     uint256 at = _scheduleHold(8e18);
-    for (uint256 i = 1; i <= 64; ++i) feed.pushRound(30e8, at + i);
-    vm.warp(at + 1 hours);
-    assertEq(adapter.latestAnswer(), SHARE);
+    feed.pushRound(245e8, at);
+    for (uint256 i = 1; i <= 5000; ++i) feed.pushRound(30e8, at + i);
+    vm.warp(at + 2 days);
+    assertEq(adapter.latestAnswer(), 245e8);
 
-    feed.pushRound(30e8, at + 65);
-    vm.expectRevert(IEquityMultiplierAdapter.HeldShareUnavailable.selector);
-    adapter.latestAnswer();
+    vm.prank(stranger);
+    adapter.snapshotHold();
+    _assertHold(at, at + 8 hours, 8e18, 245e8);
+  }
 
+  function test_heldPrice_newPhase() public {
+    uint256 at = _scheduleHold(8e18);
     feed.setPhase(2);
-    feed.pushRound(30e8, at + 66);
+    feed.pushRound(30e8, at + 1);
+    vm.warp(at + 1 hours);
     vm.expectRevert(IEquityMultiplierAdapter.HeldShareUnavailable.selector);
     adapter.latestAnswer();
+  }
+
+  function test_fuzz_heldShareIsLastRoundAtStart(uint256 before, uint256 afterStart) public {
+    before = bound(before, 0, 300);
+    afterStart = bound(afterStart, 1, 300);
+    uint256 at = _scheduleHold(8e18);
+    // round i before the start answers 100e8 + i, the last one lands exactly on the start
+    for (uint256 i = 1; i <= before; ++i) feed.pushRound(int256(100e8 + i), at - before + i);
+    for (uint256 i = 1; i <= afterStart; ++i) feed.pushRound(30e8, at + i);
+    vm.warp(at + afterStart + 1);
+    uint256 expected = before == 0 ? uint256(SHARE) : 100e8 + before;
+    assertEq(uint256(adapter.latestAnswer()), expected);
   }
 
   function test_heldPrice_badRounds() public {

@@ -35,7 +35,6 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
   uint256 public constant MIN_HOLD_NOTICE = 24 hours;
   uint256 public constant RELEASE_BAND = 0.15e18;
   uint256 public constant RATIO_TOLERANCE = 1e14;
-  uint256 public constant MAX_ROUND_WALK = 64;
   uint256 internal constant WAD = 1e18;
 
   AggregatorInterface public immutable SHARE_FEED;
@@ -245,27 +244,39 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
     return uint256(share);
   }
 
-  /// @dev Share price of the last round at or before t, walking back within the current phase
+  /// @dev Share price of the last round at or before t in the current phase: steps back from the latest round, then bisects
   function _shareAt(uint256 t) internal view returns (uint256) {
     (uint80 roundId, int256 answer, , uint256 updatedAt, ) = SHARE_FEED.latestRoundData();
-    for (uint256 i; updatedAt > t; ++i) {
-      // forge-lint: disable-next-line(unsafe-typecast)
-      if (i == MAX_ROUND_WALK || uint64(roundId) <= 1) revert HeldShareUnavailable();
-      try SHARE_FEED.getRoundData(--roundId) returns (
-        uint80,
-        int256 a,
-        uint256,
-        uint256 u,
-        uint80
-      ) {
-        (answer, updatedAt) = (a, u);
-      } catch {
-        revert HeldShareUnavailable();
+    if (updatedAt > t) {
+      uint256 phase = (uint256(roundId) >> 64) << 64;
+      uint256 hi = uint64(roundId); // a round after t
+      uint256 lo; // the last round found at or before t
+      for (uint256 step = 1; lo == 0; step *= 2) {
+        if (hi <= 1) revert HeldShareUnavailable();
+        uint256 probe = hi > step + 1 ? hi - step : 1;
+        (int256 a, uint256 u) = _round(phase | probe);
+        if (u <= t) (lo, answer) = (probe, a);
+        else hi = probe;
       }
-      if (updatedAt == 0) revert HeldShareUnavailable();
+      while (hi - lo > 1) {
+        uint256 mid = (lo + hi) / 2;
+        (int256 a, uint256 u) = _round(phase | mid);
+        if (u <= t) (lo, answer) = (mid, a);
+        else hi = mid;
+      }
     }
     if (answer <= 0) revert InvalidSharePrice();
     return uint256(answer);
+  }
+
+  function _round(uint256 roundId) internal view returns (int256 answer, uint256 updatedAt) {
+    // forge-lint: disable-next-line(unsafe-typecast)
+    try SHARE_FEED.getRoundData(uint80(roundId)) returns (uint80, int256 a, uint256, uint256 u, uint80) {
+      (answer, updatedAt) = (a, u);
+    } catch {
+      revert HeldShareUnavailable();
+    }
+    if (updatedAt == 0) revert HeldShareUnavailable();
   }
 
   function _heldShare(Hold memory h) internal view returns (uint256) {
