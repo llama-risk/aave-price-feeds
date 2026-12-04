@@ -349,11 +349,11 @@ contract EquityMultiplierAdapterTest is Test {
   }
 
   function test_hold() public {
-    vm.expectRevert(IEquityMultiplierAdapter.IssuerNotFlagged.selector);
+    vm.expectRevert(IEquityMultiplierAdapter.HoldNotTriggered.selector);
     adapter.hold();
     module.setFlagged(true);
     module.setReverts(true);
-    vm.expectRevert(IEquityMultiplierAdapter.IssuerNotFlagged.selector);
+    vm.expectRevert(IEquityMultiplierAdapter.HoldNotTriggered.selector);
     adapter.hold();
 
     module.setReverts(false);
@@ -432,18 +432,49 @@ contract EquityMultiplierAdapterTest is Test {
     assertEq(adapter.storedAccepted(), k);
   }
 
-  function test_hold_lapsesAfterFourDays() public {
-    uint256 at = _scheduleHold(8e18);
-    vm.warp(at + 4 days - 1);
-    feed.setLatestAnswer(250e8);
+  function test_hold_onUnexplainedMultiplier() public {
+    module.setMultiplier(WAD + (WAD * MAX_STEP) / WAD); // a dividend inside the step
+    vm.expectRevert(IEquityMultiplierAdapter.HoldNotTriggered.selector);
+    adapter.hold();
+
+    module.setMultiplier(8e18); // an unannounced split
+    vm.prank(stranger);
+    adapter.hold();
+    _assertHold(T0, T0, WAD, uint256(SHARE));
+    feed.setLatestAnswer(SHARE / 8);
     assertEq(adapter.latestAnswer(), SHARE);
-    vm.warp(at + 4 days);
-    _assertHoldStatus(false, false);
-    assertEq(adapter.latestAnswer(), 250e8);
+
+    vm.prank(council);
+    adapter.cancelHold();
+    module.setMultiplier(0.1e18); // an unannounced reverse split
+    adapter.hold();
+    _assertHoldStatus(true, false);
+  }
+
+  function test_hold_startsScheduledHoldEarly() public {
+    uint256 at = _scheduleHold(8e18);
+    module.setFlagged(true);
+    adapter.hold();
+    _assertHold(T0, at + 8 hours, 8e18, uint256(SHARE));
+
+    vm.warp(at + 8 hours);
+    module.setFlagged(false);
     module.setMultiplier(8e18);
     feed.setLatestAnswer(SHARE / 8);
     adapter.release();
     assertEq(adapter.storedAccepted(), 8e18);
+  }
+
+  function test_hold_staysUntilEnded() public {
+    uint256 at = _scheduleHold(8e18);
+    vm.warp(at + 30 days);
+    module.setMultiplier(8e18);
+    feed.setLatestAnswer(SHARE / 8);
+    _assertHoldStatus(true, false);
+    assertEq(adapter.latestAnswer(), SHARE);
+    adapter.release();
+    assertEq(adapter.storedAccepted(), 8e18);
+    _assertHoldStatus(false, true);
   }
 
   function test_cancelHold() public {

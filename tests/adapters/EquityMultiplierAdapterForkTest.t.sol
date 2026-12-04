@@ -191,12 +191,21 @@ contract EquityMultiplierAdapterForkTest is Test {
     _expectMismatchThenOverride(4e18);
   }
 
-  function test_sndk_noHoldMultiplierKeptOut() public {
-    _setUpSndk(0);
-    _goTo(SNDK_SPLIT);
-    assertEq(module.multiplier(SNDK), 8e18);
-    assertEq(adapter.accepted(), 1e18);
-    assertEq(adapter.latestAnswer(), 9498012500);
+  function test_sndk_holdStartsEarlyOnIssuerFlag() public {
+    _setUpSndk(8e18);
+    _goTo(SNDK_FLAG_SET);
+    vm.prank(stranger);
+    adapter.hold();
+    (uint256 at, uint256 releaseAfter, uint256 k, uint256 heldShare) = adapter.scheduledHold();
+    assertEq(at, block.timestamp);
+    assertEq(releaseAfter, SNDK_RELEASE_AFTER);
+    assertEq(k, 8e18);
+    // forge-lint: disable-next-line(unsafe-typecast)
+    assertEq(heldShare, uint256(SNDK_HELD));
+
+    _goTo(SNDK_FLAG_CLEARED);
+    adapter.release();
+    assertEq(adapter.storedAccepted(), 8e18);
   }
 
   function test_sndk_permissionlessHoldThenOverride() public {

@@ -46,7 +46,7 @@ The issuer's multiplier m is read through an `IIssuerModule` ([`CoinbaseB20Issue
 - through `release()` of a split hold the adapter agent schedules: issuer flag off, `m = A × k` within 1 bp, price within 15% of the held price;
 - by a Council `overrideRelease()`.
 
-During a hold the price is the held share price × A, for at most 4 days. Access goes through the Aave v4 AccessManager.
+During a hold the price is the held share price × A, until it is released, cancelled or overridden. Anyone can start a hold, or bring a scheduled one forward, with `hold()` while the issuer flag is on or m is outside `[A, A × (1 + MAX_STEP)]`. Access goes through the Aave v4 AccessManager.
 
 ## FixedPriceAdapter
 

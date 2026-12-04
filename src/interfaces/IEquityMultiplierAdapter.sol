@@ -34,7 +34,7 @@ interface IEquityMultiplierAdapter {
   error InvalidGate();
   error InvalidHold();
   error IssuerFlagged();
-  error IssuerNotFlagged();
+  error HoldNotTriggered();
   error IssuerUnreadable();
   error GateAlreadyOpen();
   error GateTooSoon();
@@ -71,7 +71,8 @@ interface IEquityMultiplierAdapter {
   /// @notice Schedules a split hold from `at`, released from `releaseAfter` once m = A × k
   function scheduleHold(uint64 at, uint64 releaseAfter, uint256 k) external;
 
-  /// @notice Starts a hold now, while the issuer flag is on. Anyone
+  /// @notice Starts a hold now, or brings a scheduled one forward, while the issuer flag is on or
+  /// m is outside [A, A × (1 + MAX_STEP)]. Anyone
   function hold() external;
 
   /// @notice Caches the held share price, the last share round at or before the hold start. Anyone

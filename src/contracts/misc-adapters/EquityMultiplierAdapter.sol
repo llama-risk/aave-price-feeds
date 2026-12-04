@@ -153,12 +153,18 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
 
   /// @inheritdoc IEquityMultiplierAdapter
   function hold() external {
-    if (scheduledHold.at != 0) revert HoldAlreadyScheduled();
-    (bool ok, , bool flag) = _readIssuer();
-    if (!ok || !flag) revert IssuerNotFlagged();
+    Hold memory h = scheduledHold;
+    if (_holding(h)) revert HoldAlreadyScheduled();
+    (bool ok, uint256 m, bool flag) = _readIssuer();
+    if (!ok || !(flag || _unexplained(m))) revert HoldNotTriggered();
 
     uint256 share = _share();
-    _startHold(block.timestamp, block.timestamp, WAD, share);
+    if (h.at != 0) {
+      // a scheduled hold starts now and keeps its k and release time
+      _startHold(block.timestamp, h.releaseAfter, h.k, share);
+    } else {
+      _startHold(block.timestamp, block.timestamp, WAD, share);
+    }
     emit HoldSnapshotted(share);
   }
 
@@ -266,9 +272,15 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
     return h.heldShare != 0 ? h.heldShare : _shareAt(h.at);
   }
 
-  /// @dev A hold is in force from its start for at most MAX_HOLD_DURATION
+  /// @dev A hold is in force from its start until release, cancelHold or overrideRelease
   function _holding(Hold memory h) internal view returns (bool) {
-    return h.at != 0 && block.timestamp >= h.at && block.timestamp < h.at + MAX_HOLD_DURATION;
+    return h.at != 0 && block.timestamp >= h.at;
+  }
+
+  /// @dev m moved outside what a dividend explains: below A or above A × (1 + MAX_STEP)
+  function _unexplained(uint256 m) internal view returns (bool) {
+    uint256 a = storedAccepted;
+    return m < a || m > a + (a * MAX_STEP) / WAD;
   }
 
   /// @dev A, or m if the gate admits it. closeGate ignores the expiry
