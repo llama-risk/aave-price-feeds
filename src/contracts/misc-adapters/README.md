@@ -42,11 +42,11 @@ price = share_price × A
 
 The issuer's multiplier m is read through an `IIssuerModule` ([`CoinbaseB20IssuerModule`](./CoinbaseB20IssuerModule.sol) on Base). m becomes A only:
 
-- inside a dividend gate the adapter agent opens: `A < m ≤ A × (1 + step)`, step ≤ 1%, one gate per 20 days;
-- through `release()` of a split hold the adapter agent schedules: issuer flag off, `m = A × k` within 1 bp, price within 15% of the held price;
+- inside a dividend gate the adapter agent opens: `A < m ≤ A × (1 + step)`, step ≤ 1%, one gate per 20 days. The gate prices m until someone closes it;
+- through `release()` of a split hold the adapter agent schedules: issuer flag off, m between `A × k` (1 bp below) and one dividend step above it, price within 15% of the held price;
 - by a Council `overrideRelease()`.
 
-During a hold the price is the held share price × A, until it is released, cancelled or overridden. Anyone can start a hold, or bring a scheduled one forward, with `hold()` while the issuer flag is on or m is outside `[A, A × (1 + MAX_STEP)]`. Access goes through the Aave v4 AccessManager.
+During a hold the price is the held share price × A, until it is released, cancelled or overridden. The adapter agent or the Council can start a hold, or bring a scheduled one forward, with `hold()` while the issuer flag is on or m is outside `[A, A × (1 + MAX_STEP)]`. A gate and a scheduled hold never overlap. Access goes through the Aave v4 AccessManager.
 
 ## FixedPriceAdapter
 

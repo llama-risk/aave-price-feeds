@@ -77,7 +77,7 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
     Hold memory h = scheduledHold;
     uint256 price = _holding(h)
       ? (_heldShare(h) * storedAccepted) / WAD
-      : (_share() * _gated(false)) / WAD;
+      : (_share() * _gated()) / WAD;
     if (price == 0) revert InvalidSharePrice();
     // forge-lint: disable-next-line(unsafe-typecast)
     return int256(price);
@@ -95,7 +95,7 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
 
   /// @inheritdoc IEquityMultiplierAdapter
   function accepted() external view returns (uint256) {
-    return _gated(false);
+    return _gated();
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
@@ -112,6 +112,7 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
   function openGate(uint256 step, uint64 expiresAt) external restricted {
     Gate memory g = gate;
     if (g.expiresAt != 0) revert GateAlreadyOpen();
+    if (scheduledHold.at != 0) revert HoldAlreadyScheduled();
     if (
       step == 0 ||
       step > MAX_STEP ||
@@ -130,7 +131,7 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
     if (gate.expiresAt == 0) revert NoGate();
     if (block.timestamp < gate.expiresAt) _checkCanCall(_msgSender(), _msgData());
 
-    uint256 m = _gated(true);
+    uint256 m = _gated();
     if (m != storedAccepted) _setAccepted(m);
     _closeGate();
     emit GateClosed(m);
@@ -139,6 +140,7 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
   /// @inheritdoc IEquityMultiplierAdapter
   function scheduleHold(uint64 at, uint64 releaseAfter, uint256 k) external restricted {
     if (scheduledHold.at != 0) revert HoldAlreadyScheduled();
+    if (gate.expiresAt != 0) revert GateAlreadyOpen();
     if (
       k == 0 ||
       releaseAfter < at ||
@@ -151,7 +153,7 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
   }
 
   /// @inheritdoc IEquityMultiplierAdapter
-  function hold() external {
+  function hold() external restricted {
     Hold memory h = scheduledHold;
     if (_holding(h)) revert HoldAlreadyScheduled();
     (bool ok, uint256 m, bool flag) = _readIssuer();
@@ -191,7 +193,8 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
 
     uint256 a = storedAccepted;
     uint256 expected = (a * h.k) / WAD;
-    if (_absDiff(m, expected) * WAD > expected * RATIO_TOLERANCE) {
+    // m may include one dividend step
+    if (m * WAD < expected * (WAD - RATIO_TOLERANCE) || m > expected + (expected * MAX_STEP) / WAD) {
       revert MultiplierMismatch(m, expected);
     }
 
@@ -244,13 +247,13 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
     return uint256(share);
   }
 
-  /// @dev Share price of the last round at or before t in the current phase: steps back from the latest round, then bisects
+  /// @dev Share price of the last round at or before t in the current phase
   function _shareAt(uint256 t) internal view returns (uint256) {
     (uint80 roundId, int256 answer, , uint256 updatedAt, ) = SHARE_FEED.latestRoundData();
     if (updatedAt > t) {
       uint256 phase = (uint256(roundId) >> 64) << 64;
-      uint256 hi = uint64(roundId); // a round after t
-      uint256 lo; // the last round found at or before t
+      uint256 hi = uint64(roundId);
+      uint256 lo;
       for (uint256 step = 1; lo == 0; step *= 2) {
         if (hi <= 1) revert HeldShareUnavailable();
         uint256 probe = hi > step + 1 ? hi - step : 1;
@@ -294,11 +297,11 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
     return m < a || m > a + (a * MAX_STEP) / WAD;
   }
 
-  /// @dev A, or m if the gate admits it. closeGate ignores the expiry
-  function _gated(bool ignoreExpiry) internal view returns (uint256) {
+  /// @dev A, or m if an open gate admits it, expired or not
+  function _gated() internal view returns (uint256) {
     uint256 a = storedAccepted;
     Gate memory g = gate;
-    if (g.expiresAt == 0 || (!ignoreExpiry && block.timestamp >= g.expiresAt)) return a;
+    if (g.expiresAt == 0) return a;
     if (_holding(scheduledHold)) return a;
 
     (bool ok, uint256 m, bool flag) = _readIssuer();
@@ -317,7 +320,6 @@ contract EquityMultiplierAdapter is AccessManaged, IEquityMultiplierAdapter {
 
   function _startHold(uint256 at, uint256 releaseAfter, uint256 k, uint256 heldShare) internal {
     scheduledHold = Hold(at, releaseAfter, k, heldShare);
-    _lastHoldReleased = false;
     emit HoldScheduled(at, releaseAfter, k);
   }
 

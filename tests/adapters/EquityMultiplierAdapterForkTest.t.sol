@@ -95,9 +95,11 @@ contract EquityMultiplierAdapterForkTest is Test {
     assertApproxEqAbs(adapter.latestAnswer(), 23141942273, 1);
 
     _goTo(NVDA_EXPIRED);
-    assertEq(adapter.accepted(), 1e18);
+    assertEq(adapter.accepted(), NVDA_M);
+    int256 expiredPrice = adapter.latestAnswer();
     _closeGateAsStranger();
     assertEq(adapter.storedAccepted(), NVDA_M);
+    assertEq(adapter.latestAnswer(), expiredPrice);
     assertApproxEqAbs(adapter.latestAnswer(), 24001904632, 1);
     assertEq(MAG7_SPOKE_ORACLE.getReservePrice(NVDA_RESERVE_ID), uint256(adapter.latestAnswer()));
   }
@@ -194,7 +196,7 @@ contract EquityMultiplierAdapterForkTest is Test {
   function test_sndk_holdStartsEarlyOnIssuerFlag() public {
     _setUpSndk(8e18);
     _goTo(SNDK_FLAG_SET);
-    vm.prank(stranger);
+    vm.prank(agent);
     adapter.hold();
     (uint256 at, uint256 releaseAfter, uint256 k, uint256 heldShare) = adapter.scheduledHold();
     assertEq(at, block.timestamp);
@@ -208,10 +210,10 @@ contract EquityMultiplierAdapterForkTest is Test {
     assertEq(adapter.storedAccepted(), 8e18);
   }
 
-  function test_sndk_permissionlessHoldThenOverride() public {
+  function test_sndk_agentHoldThenOverride() public {
     _setUpSndk(0);
     _goTo(SNDK_FLAG_SET);
-    vm.prank(stranger);
+    vm.prank(agent);
     adapter.hold();
     _assertHoldStatus(true, false);
     (, , uint256 k, uint256 heldShare) = adapter.scheduledHold();
@@ -261,10 +263,11 @@ contract EquityMultiplierAdapterForkTest is Test {
       })
     );
 
-    bytes4[] memory agentSelectors = new bytes4[](3);
+    bytes4[] memory agentSelectors = new bytes4[](4);
     agentSelectors[0] = IEquityMultiplierAdapter.openGate.selector;
     agentSelectors[1] = IEquityMultiplierAdapter.closeGate.selector;
     agentSelectors[2] = IEquityMultiplierAdapter.scheduleHold.selector;
+    agentSelectors[3] = IEquityMultiplierAdapter.hold.selector;
     bytes4[] memory councilSelectors = new bytes4[](2);
     councilSelectors[0] = IEquityMultiplierAdapter.cancelHold.selector;
     councilSelectors[1] = IEquityMultiplierAdapter.overrideRelease.selector;

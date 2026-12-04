@@ -62,17 +62,17 @@ interface IEquityMultiplierAdapter {
 
   function issuerModule() external view returns (address);
 
-  /// @notice Opens a dividend gate: accepts A < m ≤ A × (1 + step) until expiresAt
+  /// @notice Opens a dividend gate: accepts A < m ≤ A × (1 + step) until closed. Not while a hold is scheduled
   function openGate(uint256 step, uint64 expiresAt) external;
 
   /// @notice Closes the gate and saves A = m if it passes. Anyone after expiry
   function closeGate() external;
 
-  /// @notice Schedules a split hold from `at`, released from `releaseAfter` once m = A × k
+  /// @notice Schedules a split hold from `at`, released from `releaseAfter` once m = A × k. Not while a gate is open
   function scheduleHold(uint64 at, uint64 releaseAfter, uint256 k) external;
 
   /// @notice Starts a hold now, or brings a scheduled one forward, while the issuer flag is on or
-  /// m is outside [A, A × (1 + MAX_STEP)]. Anyone
+  /// m is outside [A, A × (1 + MAX_STEP)]
   function hold() external;
 
   /// @notice Caches the held share price, the last share round at or before the hold start. Anyone
